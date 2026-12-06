@@ -100,6 +100,8 @@ async def submit_correction(correction: CorrectionIn) -> CorrectionResponse:
         new_predictions=[
             PredictionOut(**pred) for pred in outcome["new_predictions"]
         ],
+        correction_window_start=outcome["correction_window_start"],
+        replayed_earlier_seqs=outcome["replayed_earlier_seqs"],
     )
 
 

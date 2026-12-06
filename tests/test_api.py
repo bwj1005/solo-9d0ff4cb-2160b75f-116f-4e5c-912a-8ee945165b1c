@@ -237,12 +237,15 @@ def test_non_finite_readings_rejected_by_schema() -> None:
             SegmentIn(pump_id="V", seq=1, readings=[0.1, bad])
 
 
-def test_correction_without_snapshot_returns_409_and_keeps_state(client: TestClient, monkeypatch) -> None:
-    monkeypatch.setattr(store_module, "MAX_SNAPSHOTS", 2)
+def test_correction_outside_window_returns_409_and_keeps_state(client, monkeypatch) -> None:
+    """窗口外更正：409 且在任何失效动作之前返回，状态原样保留。"""
+    monkeypatch.setattr(store_module, "SNAPSHOT_INTERVAL", 2)
+    monkeypatch.setattr(store_module, "CORRECTION_WINDOW", 2)
     for seq in range(1, 5):
         _post_segments(client, [_seg("K", seq, 0.1 * seq)])
     preds_before = client.get("/predictions/K").json()
 
+    # 已入模 1..4，窗口为 3..4；更正第 1 段属于窗口外
     r = client.post(
         "/corrections", json={"pump_id": "K", "seq": 1, "readings": [0.9] * 4}
     )

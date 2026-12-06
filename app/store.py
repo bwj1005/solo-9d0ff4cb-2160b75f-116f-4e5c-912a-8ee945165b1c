@@ -18,11 +18,32 @@ import numpy as np
 
 from .rnn import MODEL
 
-MAX_SNAPSHOTS = 10_000  # 每台泵保留的入段前隐状态上限，防止无界增长
+# ---------------------------------------------------------------------------
+# 回算快照策略
+#
+# 不再为每个入模片段保存一份隐状态，而是每 SNAPSHOT_INTERVAL 段保存一个
+# 检查点（保存的是"应用该段之前"的隐状态）。更正时回滚到目标段之前最近的
+# 检查点，再向前重放最多 SNAPSHOT_INTERVAL - 1 = 255 段，即可精确恢复入模前
+# 状态（与从头推理逐位一致，因为重放走的是同一个 MODEL.step）。
+#
+# 每台泵只保留最近 MAX_SNAPSHOTS 个检查点：
+#   覆盖跨度 = 100 * 256 = 25,600 段
+#   更正窗口 = 最近 CORRECTION_WINDOW = 10,000 个已入模片段
+# 因而窗口内任意片段都能找到 ≤255 段之前的检查点，快照数始终 ≤100。
+# ---------------------------------------------------------------------------
+MAX_SNAPSHOTS = 100
+SNAPSHOT_INTERVAL = 256  # 检查点间隔；回滚最多额外推理 255 个更早片段
+CORRECTION_WINDOW = 10_000  # 最近入模、允许更正的片段数
+
+# 窗口 + 回滚预算必须被快照覆盖范围包住，否则窗口边缘会无快照可用。
+assert MAX_SNAPSHOTS * SNAPSHOT_INTERVAL >= CORRECTION_WINDOW + SNAPSHOT_INTERVAL - 1
 
 
 class SnapshotUnavailableError(RuntimeError):
-    """请求更正的片段过早，其入模前隐状态快照已被上限回收。"""
+    """请求更正的片段超出更正窗口，或已无可用检查点。
+
+    抛错发生在任何失效动作之前，调用方据此返回 409 且原状态不变。
+    """
 
 
 def _now_iso() -> str:
@@ -77,7 +98,8 @@ class PumpState:
     predictions: dict[int, PredictionRecord] = field(default_factory=dict)
     # 被更正淘汰的历史预测（仅留档，绝不对外返回）
     prediction_history: list[PredictionRecord] = field(default_factory=list)
-    # seq -> 应用该段"之前"的隐状态快照，用于更正后重放
+    # 检查点：seq -> 应用该段"之前"的隐状态；只存间隔为 SNAPSHOT_INTERVAL
+    # 的少量检查点（见模块顶部说明），更正时从其向前重放恢复。
     snapshots: dict[int, np.ndarray] = field(default_factory=dict)
     hidden: np.ndarray = field(default_factory=MODEL.initial_state)
     model_version: int = 0
@@ -86,6 +108,15 @@ class PumpState:
     @property
     def next_expected_seq(self) -> int:
         return len(self.applied) + 1
+
+    @property
+    def latest_applied_seq(self) -> int:
+        return max(self.applied) if self.applied else 0
+
+    @property
+    def correction_window_start(self) -> int:
+        """当前可更正的最早序号：随实际入模进度滑动。"""
+        return max(1, self.latest_applied_seq - CORRECTION_WINDOW + 1)
 
 
 class PumpStore:
@@ -109,13 +140,18 @@ class PumpStore:
 
     # ------------------------------------------------------------------
     def _apply_available_prefix(self, state: PumpState) -> list[PredictionRecord]:
-        """从 next_expected 开始，把所有连续到号的缓冲/新片段按序喂入模型。"""
+        """从 next_expected 开始，把所有连续到号的缓冲/新片段按序喂入模型。
+
+        每个片段只在首次按序入模时推理一次；仅当 seq 是检查点位置时才保存
+        "应用该段之前"的隐状态。
+        """
         produced: list[PredictionRecord] = []
         while state.next_expected_seq in state.buffered:
             seq = state.next_expected_seq
             record = state.buffered.pop(seq)
 
-            state.snapshots[seq] = state.hidden.copy()
+            if (seq - 1) % SNAPSHOT_INTERVAL == 0:
+                state.snapshots[seq] = state.hidden.copy()
             state.hidden, amplitude = MODEL.step(state.hidden, record.readings)
             state.applied[seq] = record
             state.model_version += 1
@@ -135,10 +171,16 @@ class PumpStore:
     def _trim_snapshots(state: PumpState) -> None:
         if len(state.snapshots) <= MAX_SNAPSHOTS:
             return
-        # 最早的序号先淘汰；seq=1 之后的旧快照更正时也很少再需要
+        # 只保留最近 MAX_SNAPSHOTS 个检查点（按序号淘汰最老的）
         stale = sorted(state.snapshots)[: len(state.snapshots) - MAX_SNAPSHOTS]
         for seq in stale:
             del state.snapshots[seq]
+
+    @staticmethod
+    def _checkpoint_for(state: PumpState, seq: int) -> int | None:
+        """返回不大于 seq 的最近检查点序号；没有则返回 None。"""
+        candidates = [s for s in state.snapshots if s <= seq]
+        return max(candidates) if candidates else None
 
     # ------------------------------------------------------------------
     async def ingest(
@@ -240,6 +282,8 @@ class PumpStore:
                             "invalidated_base_seqs": [],
                             "new_predictions": [],
                             "model_version": state.model_version,
+                            "correction_window_start": state.correction_window_start,
+                            "replayed_earlier_seqs": 0,
                             "detail": "缓冲片段内容一致，无需更正",
                         }
                     state.buffered[seq] = SegmentRecord(
@@ -254,6 +298,8 @@ class PumpStore:
                         "invalidated_base_seqs": [],
                         "new_predictions": [],
                         "model_version": state.model_version,
+                        "correction_window_start": state.correction_window_start,
+                        "replayed_earlier_seqs": 0,
                         "detail": "片段尚未入模，已直接替换缓冲内容",
                     }
                 return None  # 路由层转 404
@@ -265,15 +311,29 @@ class PumpStore:
                     "invalidated_base_seqs": [],
                     "new_predictions": [],
                     "model_version": state.model_version,
+                    "correction_window_start": state.correction_window_start,
+                    "replayed_earlier_seqs": 0,
                     "detail": "更正内容与原读数一致，幂等忽略",
                 }
 
             # 先确认可回滚，再做任何失效操作，避免"停供后报错"的中间态
-            if seq not in state.snapshots:
+            window_start = state.correction_window_start
+            if seq < window_start:
                 raise SnapshotUnavailableError(
-                    f"泵 {pump_id} 第 {seq} 段的入模前快照已被回收，"
-                    "无法回滚重算；请在快照保留窗口内更正，或重新全量上报"
+                    f"泵 {pump_id} 第 {seq} 段已滑出更正窗口"
+                    f"（最近可更正序号为 {window_start}；窗口覆盖最近 "
+                    f"{CORRECTION_WINDOW} 个已入模片段）"
                 )
+            checkpoint_seq = self._checkpoint_for(state, seq)
+            if checkpoint_seq is None:
+                raise SnapshotUnavailableError(
+                    f"泵 {pump_id} 第 {seq} 段没有可用检查点，无法回滚重算"
+                )
+            # 从最近检查点向前重放至更正段之前，恢复"入模前"精确状态；
+            # 额外推理段数 = seq - checkpoint_seq ≤ SNAPSHOT_INTERVAL - 1 = 255。
+            restored = state.snapshots[checkpoint_seq].copy()
+            for earlier in range(checkpoint_seq, seq):
+                restored, _ = MODEL.step(restored, state.applied[earlier].readings)
 
             # 1) 立即停供从更正段起产生的全部旧预测
             now = _now_iso()
@@ -287,7 +347,7 @@ class PumpStore:
 
             # 2) 回滚模型状态到更正段之前；更正段之后的原片段退回缓冲，
             #    稍后与新读数一起按序重新喂入，避免数据丢失
-            state.hidden = state.snapshots[seq].copy()
+            state.hidden = restored
             affected = sorted(s for s in state.applied if s >= seq)
             for s in affected:
                 record = state.applied.pop(s)
@@ -295,7 +355,8 @@ class PumpStore:
                 if s != seq:
                     state.buffered[s] = record
 
-            # 3) 放入新读数，连同后续原片段按序重新喂入
+            # 3) 放入新读数，连同后续原片段按序重新喂入。重复的入模动作来自
+            #    更正重放，不改变"首次入模只推理一次"的上报/补报语义。
             state.buffered[seq] = SegmentRecord(
                 seq=seq,
                 readings=list(readings),
@@ -312,9 +373,12 @@ class PumpStore:
                 "invalidated_base_seqs": invalidated,
                 "new_predictions": new_predictions,
                 "model_version": state.model_version,
+                "correction_window_start": state.correction_window_start,
+                "replayed_earlier_seqs": seq - checkpoint_seq,
                 "detail": (
                     f"已替换第 {seq} 段并续算至第 {state.next_expected_seq - 1} 段；"
-                    f"失效旧预测 {len(invalidated)} 条，新预测 {len(new_records)} 条"
+                    f"失效旧预测 {len(invalidated)} 条，新预测 {len(new_records)} 条；"
+                    f"为恢复入模前状态额外推理 {seq - checkpoint_seq} 段"
                 ),
             }
 
@@ -367,6 +431,12 @@ class PumpStore:
             "model_version": state.model_version,
             "waiting": bool(state.buffered),
             "latest_prediction": latest,
+            "latest_applied_seq": state.latest_applied_seq,
+            "correction_window_start": state.correction_window_start,
+            "correction_window_end": state.latest_applied_seq,
+            "snapshot_count": len(state.snapshots),
+            "max_snapshots": MAX_SNAPSHOTS,
+            "snapshot_interval": SNAPSHOT_INTERVAL,
         }
 
 

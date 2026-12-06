@@ -127,6 +127,13 @@ class CorrectionResponse(BaseModel):
         ..., description="立即停供的旧预测（按其 base_seq 列出）"
     )
     new_predictions: list[PredictionOut]
+    correction_window_start: int = Field(
+        ..., description="当前可更正的最早片段序号（随实际入模进度滑动）"
+    )
+    replayed_earlier_seqs: int = Field(
+        ...,
+        description="为恢复入模前状态额外推理的更早片段数（不超过 255）",
+    )
 
 
 class MissingResponse(BaseModel):
@@ -146,3 +153,9 @@ class PumpStatusOut(BaseModel):
     model_version: int
     waiting: bool
     latest_prediction: PredictionOut | None
+    latest_applied_seq: int = Field(..., description="最近已入模的片段序号")
+    correction_window_start: int = Field(..., description="可更正的最早序号")
+    correction_window_end: int = Field(..., description="可更正的最晚序号")
+    snapshot_count: int = Field(..., description="当前保留的检查点数（≤100）")
+    max_snapshots: int
+    snapshot_interval: int = Field(..., description="检查点间隔（回滚重放上限）")
